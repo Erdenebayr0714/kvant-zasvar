@@ -42,9 +42,28 @@ function hhmm(ts) { const d = new Date(ts); return `${String(d.getHours()).padSt
 const COLORS = ['#0EA5E9', '#6366F1', '#F59E0B', '#10B981', '#EF4444', '#8B5CF6', '#EC4899', '#14B8A6', '#F97316', '#0B1C36'];
 function avatar(name, size = 36) {
   const n = name || '?';
+  const u = (S.users || []).find(x => x.name === n) || (S.me && S.me.name === n ? S.me : null);
+  if (u && u.avatar_id) return `<img class="av" src="/img/${u.avatar_id}" alt="" style="width:${size}px;height:${size}px;object-fit:cover;padding:0;background:#e6ebf2">`;
   const base = n.includes('.') ? n.split('.').slice(1).join('.') : n;
   let h = 0; for (const c of n) h = (h * 31 + c.charCodeAt(0)) >>> 0;
   return `<div class="av" style="width:${size}px;height:${size}px;background:${COLORS[h % COLORS.length]};font-size:${Math.round(size * .36)}px">${esc(base.slice(0, 2))}</div>`;
+}
+// square crop + compress for profile photos
+function squareImage(file, size = 320) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => { const im = new Image(); im.onload = () => {
+      const s = Math.min(im.width, im.height); const c = document.createElement('canvas'); c.width = c.height = size;
+      c.getContext('2d').drawImage(im, (im.width - s) / 2, (im.height - s) / 2, s, s, 0, 0, size, size);
+      res(c.toDataURL('image/jpeg', .82)); }; im.onerror = rej; im.src = fr.result; };
+    fr.onerror = rej; fr.readAsDataURL(file);
+  });
+}
+async function uploadAvatar(file, userId) {
+  const data = await squareImage(file);
+  const { id } = await api('/images', { method: 'POST', body: { data } });
+  await api(userId && userId !== S.me.id ? `/users/${userId}/avatar` : '/me/avatar', { method: 'POST', body: { image_id: id } });
+  S.users = await api('/users'); S.me = await api('/me');
 }
 const isAdmin = () => S.me && S.me.role === 'admin';
 const stageLabel = k => (S.meta.stages.find(s => s.key === k) || {}).label || k;
@@ -116,6 +135,7 @@ function lightbox(src) {
   const d = document.createElement('div'); d.className = 'lightbox'; d.innerHTML = `<img src="${src}">`;
   d.onclick = () => d.remove(); document.body.appendChild(d);
 }
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { const ovs = $$('#modal-root .ov'); if (ovs.length) ovs[ovs.length - 1].remove(); const lb = $('.lightbox'); if (lb) lb.remove(); } });
 document.addEventListener('click', e => { const im = e.target.closest('img[data-zoom]'); if (im) lightbox(im.src); });
 
 // image compress & upload
@@ -135,6 +155,46 @@ function compress(file, max = 1400, q = 0.72) {
     };
     fr.onerror = rej; fr.readAsDataURL(file);
   });
+}
+
+
+// ---------------- push notifications ----------------
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+const isIOS = () => /iPhone|iPad|iPod/.test(navigator.userAgent);
+const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+function b64ToU8(b) { const p = '='.repeat((4 - b.length % 4) % 4); const s = atob((b + p).replace(/-/g, '+').replace(/_/g, '/')); return Uint8Array.from([...s].map(c => c.charCodeAt(0))); }
+async function swReg() { if (!('serviceWorker' in navigator)) return null; try { return await navigator.serviceWorker.register('/sw.js'); } catch (e) { return null; } }
+async function pushState() {
+  if (!pushSupported()) return isIOS() && !isStandalone() ? 'ios-install' : 'unsupported';
+  if (Notification.permission === 'denied') return 'denied';
+  const reg = await swReg(); const sub = reg && await reg.pushManager.getSubscription();
+  return sub && Notification.permission === 'granted' ? 'on' : 'off';
+}
+async function enablePush() {
+  const reg = await swReg(); if (!reg) throw new Error('Энэ төхөөрөмж мэдэгдэл дэмжихгүй байна');
+  const perm = await Notification.requestPermission();
+  if (perm !== 'granted') throw new Error('Мэдэгдлийн зөвшөөрөл өгөөгүй байна');
+  const { key } = await api('/push/key');
+  let sub = await reg.pushManager.getSubscription();
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToU8(key) });
+  await api('/push/subscribe', { method: 'POST', body: { sub: sub.toJSON() } });
+}
+async function disablePush() {
+  const reg = await swReg(); const sub = reg && await reg.pushManager.getSubscription();
+  if (sub) { await api('/push/unsubscribe', { method: 'POST', body: { endpoint: sub.endpoint } }); await sub.unsubscribe(); }
+}
+async function pushBanner(el) {
+  const st = await pushState();
+  if (st === 'on' || st === 'unsupported' || localStorage.getItem('qz_push_dismiss') === '1') return;
+  const msg = st === 'ios-install' ? 'Мэдэгдэл авахын тулд эхлээд аппыг нүүр дэлгэцэндээ нэмнэ үү: Safari → «Хуваалцах» → «Add to Home Screen». Дараа нь нүүр дэлгэцнээс нээгээд энд мэдэгдлээ асаана.'
+    : st === 'denied' ? 'Мэдэгдэл хаалттай байна. Утасныхаа тохиргооноос энэ апп/сайтын мэдэгдлийг зөвшөөрнө үү.'
+    : 'Шинэ чат, ажлын шинэчлэлийн мэдэгдлийг утсандаа авах уу?';
+  const d = document.createElement('div');
+  d.className = 'alert blue mb';
+  d.innerHTML = `${ic('bell')}<div style="flex:1">${msg}${st === 'off' ? `<div class="row mt" style="gap:8px;margin-top:8px"><button class="btn pri sm" id="pon">Мэдэгдэл асаах</button></div>` : ''}</div><button class="btn ghost sm" id="pdis" title="Хаах">${ic('x')}</button>`;
+  el.prepend(d);
+  $('#pdis', d).onclick = () => { localStorage.setItem('qz_push_dismiss', '1'); d.remove(); };
+  if ($('#pon', d)) $('#pon', d).onclick = async () => { try { await enablePush(); toast('Мэдэгдэл асаалаа 🔔'); d.remove(); } catch (e) { fail(e); } };
 }
 
 // ---------------- login ----------------
@@ -236,6 +296,7 @@ function every(ms, fn) { S.timers.push(setInterval(fn, ms)); }
 async function route() {
   if (!S.me) return;
   stopTimers();
+  $('#modal-root').innerHTML = '';
   every(20000, pollUnread);
   const h = (location.hash.replace(/^#/, '') || '/').split('?')[0];
   const parts = h.split('/').filter(Boolean);
@@ -259,6 +320,11 @@ async function route() {
   } catch (e) { if (S.me) { console.error(e); fail(e); } }
 }
 window.addEventListener('hashchange', route);
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) { hiddenAt = Date.now(); return; }
+  if (S.me && hiddenAt && Date.now() - hiddenAt > 30000 && !$('#modal-root .ov') && !(document.activeElement && /TEXTAREA|INPUT/.test(document.activeElement.tagName))) { pollUnread(); route(); }
+});
 
 // ---------------- job card ----------------
 function jobFlags(j) {
@@ -345,6 +411,7 @@ async function pageHome() {
       <div class="card pad"><h3 class="sec">${ic('users')} Захиалагчаар (засварт байгаа)</h3>
         <div class="pipe">${d.byCustomer.map(c => `<a href="#/jobs?customer=${encodeURIComponent(c.c)}"><span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(c.c)}</span><span class="bar"><i style="width:${c.n / Math.max(1, d.byCustomer[0]?.n || 1) * 100}%;background:#6366F1"></i></span><span class="n">${c.n}</span></a>`).join('') || '<div class="empty">—</div>'}</div></div>
     </div>`;
+  pushBanner(page).catch(() => {});
   every(60000, () => { if (location.hash === '' || location.hash === '#/') pageHome(); });
 }
 function kpi(lbl, val, sub, i, bg, fg, href) {
@@ -454,7 +521,8 @@ async function pageJob(id, tab) {
       <div style="flex:1;min-width:240px"><label class="f">Засварын төрөл (оношлогооны дараа)</label>
         <div class="pick" id="rt">${S.meta.repairTypes.map(t => `<button class="${j.repair_type === t ? 'on' : ''}" data-v="${t}">${t}</button>`).join('')}</div></div>
       <div><label class="f">Төлөв</label><div class="pick">
-        <button id="hold" class="${j.hold ? 'on' : ''}">${ic('pause', 'ic')} Сэлбэг хүлээгдэж байгаа</button>
+        ${Object.entries(S.meta.holds).map(([k, l]) => `<button data-hold="${esc(k)}" class="${j.hold === k ? 'on' : ''}">${ic('pause', 'ic')} ${esc(l)}</button>`).join('')}
+        ${j.hold && !S.meta.holds[j.hold] ? `<button data-hold="${esc(j.hold)}" class="on">${esc(j.hold)}</button>` : ''}
         <button id="unr" class="${j.outcome ? 'on' : ''}">${ic('x', 'ic')} Засварлах боломжгүй</button></div></div>
     </div>
   </div>
@@ -484,7 +552,7 @@ async function pageJob(id, tab) {
     const v = b.dataset.v === j.repair_type ? '' : b.dataset.v;
     try { await api('/jobs/' + j.id, { method: 'PUT', body: { repair_type: v } }); pageJob(id, tab); } catch (e) { fail(e); }
   });
-  $('#hold').onclick = async () => { try { await api('/jobs/' + j.id, { method: 'PUT', body: { hold: j.hold ? '' : 'parts' } }); pageJob(id, tab); } catch (e) { fail(e); } };
+  $$('[data-hold]').forEach(b => b.onclick = async () => { try { await api('/jobs/' + j.id, { method: 'PUT', body: { hold: j.hold === b.dataset.hold ? '' : b.dataset.hold } }); pageJob(id, tab); } catch (e) { fail(e); } });
   $('#unr').onclick = async () => {
     if (!j.outcome && !(await confirmBox('Энэ ажлыг <b>засварлах боломжгүй</b> гэж тэмдэглэх үү?'))) return;
     try { await api('/jobs/' + j.id, { method: 'PUT', body: { outcome: j.outcome ? '' : 'unrepairable' } }); pageJob(id, tab); } catch (e) { fail(e); }
@@ -822,6 +890,7 @@ function editUser(u) {
     <div class="field"><label class="f">Салбар</label><select class="in" id="u_branch">${['Улаанбаатар', 'Багануур', 'Удирдлага'].map(b => `<option ${u.branch === b ? 'selected' : ''}>${b}</option>`).join('')}</select></div>
     <div class="field"><label class="f">Утасны дугаар</label><input class="in" id="u_phone" type="tel" inputmode="tel" value="${esc(u.phone || '')}" placeholder="99xxxxxx"></div>
     <div class="field"><label class="f">Эрх</label><select class="in" id="u_role"><option value="staff">Ажилтан</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Админ</option></select></div>
+    ${!nu ? `<div class="field row" style="gap:10px">${avatar(u.name, 48)}<label class="btn sm">${ic('img')} Зураг солих<input type="file" accept="image/*" hidden id="u_av"></label></div>` : ''}
     ${!nu ? `<div class="field"><label class="row" style="gap:8px"><input type="checkbox" id="u_active" ${u.active ? 'checked' : ''}> Идэвхтэй (нэвтрэх эрхтэй)</label></div>` : ''}
     <div class="acts">${!nu ? `<button class="btn" id="rst">Нууц үг шинэчлэх</button><span style="flex:1"></span>` : ''}<button class="btn" data-close>Болих</button><button class="btn pri" id="ok">Хадгалах</button></div>`, (m, close) => {
     $('#ok', m).onclick = async () => {
@@ -832,6 +901,7 @@ function editUser(u) {
         S.users = await api('/users'); if (location.hash.startsWith('#/staff')) pageStaff();
       } catch (e) { fail(e); }
     };
+    if ($('#u_av', m)) $('#u_av', m).onchange = async e => { const f = e.target.files[0]; if (!f) return; try { await uploadAvatar(f, u.id); close(); toast('Зураг солигдлоо'); if (location.hash.startsWith('#/staff')) pageStaff(); } catch (er) { fail(er); } };
     if ($('#rst', m)) $('#rst', m).onclick = async () => {
       if (!(await confirmBox(`${esc(u.name)}-ийн нууц үгийг шинээр үүсгэх үү?`))) return;
       try { const r = await api(`/users/${u.id}/reset`, { method: 'POST' }); close(); modal(`<h3>Шинэ нууц үг</h3><p style="font-size:28px;text-align:center"><span class="pinbox">${r.init_pin}</span></p><div class="acts"><button class="btn pri" data-close>Ойлголоо</button></div>`); S.users = await api('/users'); pageStaff(); } catch (e) { fail(e); }
@@ -858,14 +928,42 @@ function pageSettings() {
   const page = shell('settings', 'Тохиргоо');
   page.innerHTML = `<div class="grid g2" style="max-width:900px">
     <div class="card pad"><h3 class="sec">${ic('users')} Миний мэдээлэл</h3><div class="row">${avatar(S.me.name, 48)}<div><div class="b">${esc(S.me.name)}</div><div class="small muted">${esc(S.me.position || '')} · ${esc(S.me.branch || '')}${isAdmin() ? ' · Админ' : ''}</div></div></div>
+      <div class="row wrap mt" style="gap:8px"><label class="btn">${ic('img')} Профайл зураг солих<input type="file" accept="image/*" hidden id="avf"></label>
+        ${S.me.avatar_id ? `<button class="btn ghost" id="avdel">Зураг устгах</button>` : ''}</div>
       <button class="btn danger mt" id="lo">${ic('logout')} Аппаас гарах</button></div>
+    <div class="card pad"><h3 class="sec">${ic('bell')} Мэдэгдэл</h3><p class="small muted" style="margin-top:0">Шинэ чат, ажлын шат солигдох, эд анги явах, засвар дуусах, баталгаат буцалтын мэдэгдлийг энэ төхөөрөмж дээр авна.</p><div id="pst" class="small b mb">Шалгаж байна…</div><div id="pbt"></div></div>
     <div class="card pad"><h3 class="sec">${ic('shield')} Нууц үг солих</h3>
       <div class="field"><label class="f">Одоогийн нууц үг</label><input class="in" type="password" id="op"></div>
       <div class="field"><label class="f">Шинэ нууц үг</label><input class="in" type="password" id="np"></div>
       <button class="btn pri" id="sp">Солих</button></div>
+    ${isAdmin() ? `<div class="card pad"><h3 class="sec">${ic('pause')} Ажлын төлөвүүд</h3><p class="small muted" style="margin-top:0">Ажлын хуудасны «Төлөв» хэсэгт гарах сонголтууд. Нэмэх, нэр засах, устгах боломжтой.</p>
+      <div id="hl" class="col" style="gap:8px"></div>
+      <div class="row wrap mt" style="gap:8px"><button class="btn" id="hadd">${ic('plus')} Төлөв нэмэх</button><button class="btn pri" id="hsave">Хадгалах</button></div></div>` : ''}
     ${isAdmin() ? `<div class="card pad"><h3 class="sec">${ic('download')} Өгөгдөл</h3><p class="small muted">Бүх ажлын бүртгэлийг Excel-д нээгддэг CSV файлаар татна.</p><a class="btn" href="/api/export.csv">${ic('download')} Татах</a></div>` : ''}
   </div>`;
   $('#lo').onclick = async () => { await api('/logout', { method: 'POST' }); S.me = null; renderLogin(); };
+  const drawPush = async () => {
+    const st = await pushState();
+    const txt = { on: '🔔 Асаалттай', off: '🔕 Унтраалттай', denied: '⛔ Утасны тохиргоонд хаалттай байна', unsupported: 'Энэ браузер мэдэгдэл дэмжихгүй', 'ios-install': 'iPhone дээр эхлээд аппыг нүүр дэлгэцэнд нэмэх шаардлагатай (Safari → Хуваалцах → Add to Home Screen)' }[st];
+    $('#pst').textContent = txt;
+    $('#pbt').innerHTML = st === 'off' ? `<button class="btn pri" id="pon2">${ic('bell')} Мэдэгдэл асаах</button>` : st === 'on' ? `<button class="btn" id="poff">Унтраах</button>` : '';
+    if ($('#pon2')) $('#pon2').onclick = async () => { try { await enablePush(); toast('Мэдэгдэл асаалаа 🔔'); drawPush(); } catch (e) { fail(e); } };
+    if ($('#poff')) $('#poff').onclick = async () => { try { await disablePush(); drawPush(); } catch (e) { fail(e); } };
+  };
+  drawPush();
+  $('#avf').onchange = async e => { const f = e.target.files[0]; if (!f) return; try { toast('Зураг хуулж байна…'); await uploadAvatar(f); toast('Профайл зураг солигдлоо'); pageSettings(); } catch (er) { fail(er); } };
+  if ($('#avdel')) $('#avdel').onclick = async () => { try { await api('/me/avatar', { method: 'POST', body: { image_id: null } }); S.users = await api('/users'); S.me = await api('/me'); pageSettings(); } catch (er) { fail(er); } };
+  if (isAdmin()) {
+    let hs = Object.entries(S.meta.holds).map(([key, label]) => ({ key, label }));
+    const drawH = () => {
+      $('#hl').innerHTML = hs.map((h, i) => `<div class="row" style="gap:6px"><input class="in" data-hi="${i}" value="${esc(h.label)}" placeholder="Жишээ: Төлбөр хүлээж байгаа"><button class="iconbtn" data-hd="${i}" title="Устгах">${ic('trash')}</button></div>`).join('') || '<div class="small muted">Төлөв алга</div>';
+      $$('[data-hi]').forEach(x => x.oninput = () => { hs[+x.dataset.hi].label = x.value; });
+      $$('[data-hd]').forEach(x => x.onclick = () => { hs.splice(+x.dataset.hd, 1); drawH(); });
+    };
+    drawH();
+    $('#hadd').onclick = () => { hs.push({ key: '', label: '' }); drawH(); const ins = $$('[data-hi]'); ins[ins.length - 1].focus(); };
+    $('#hsave').onclick = async () => { try { const r = await api('/settings/holds', { method: 'PUT', body: { holds: hs } }); S.meta.holds = r.holds; hs = Object.entries(r.holds).map(([key, label]) => ({ key, label })); drawH(); toast('Төлөвүүд хадгалагдлаа'); } catch (er) { fail(er); } };
+  }
   $('#sp').onclick = async () => { try { await api('/me/password', { method: 'POST', body: { old_password: $('#op').value, new_password: $('#np').value } }); toast('Нууц үг солигдлоо'); $('#op').value = $('#np').value = ''; } catch (e) { fail(e); } };
 }
 function pageMenu() {
@@ -883,6 +981,7 @@ async function boot() {
     if (r.status !== 200) return renderLogin();
     S.me = await r.json();
     [S.meta, S.users, S.unread] = await Promise.all([api('/meta'), api('/users'), api('/unread')]);
+    swReg();
     route();
   } catch (e) { console.error(e); renderLogin(); }
 }

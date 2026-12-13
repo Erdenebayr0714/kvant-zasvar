@@ -3,6 +3,7 @@ const crypto = require('crypto');
 const path = require('path');
 const bcrypt = require('bcryptjs');
 const QRCode = require('qrcode');
+const webpush = require('web-push');
 const { q, init, pin, seed } = require('./db');
 const D = require('./domain');
 
@@ -39,7 +40,7 @@ const userCache = new Map();
 async function auth(req, res, next) {
   const uid = verify(cookie(req, 'qz'));
   if (!uid) return res.status(401).json({ error: 'Нэвтэрнэ үү' });
-  const { rows } = await q('select id, name, position, branch, role, active from qz_users where id=$1', [uid]);
+  const { rows } = await q('select id, name, position, branch, role, active, avatar_id from qz_users where id=$1', [uid]);
   if (!rows.length || !rows[0].active) return res.status(401).json({ error: 'Нэвтэрнэ үү' });
   req.user = rows[0];
   next();
@@ -82,6 +83,24 @@ api.post('/me/password', wrap(async (req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------- custom holds (statuses) ----------
+async function getHolds() {
+  const r = await q("select value from qz_settings where key='holds'");
+  return r.rows.length ? JSON.parse(r.rows[0].value) : { ...D.HOLDS };
+}
+api.put('/settings/holds', admin, wrap(async (req, res) => {
+  const list = Array.isArray(req.body.holds) ? req.body.holds : [];
+  const out = {};
+  for (const h of list) {
+    const label = String(h.label || '').trim().slice(0, 60);
+    if (!label) continue;
+    const key = h.key && /^[a-z0-9_]+$/.test(h.key) ? h.key : 'h' + crypto.randomBytes(4).toString('hex');
+    out[key] = label;
+  }
+  await q("insert into qz_settings values('holds',$1) on conflict(key) do update set value=excluded.value", [JSON.stringify(out)]);
+  res.json({ holds: out });
+}));
+
 // ---------- meta ----------
 api.get('/meta', wrap(async (req, res) => {
   const s = await q("select key, value from qz_settings where key in ('models','customers')");
@@ -91,7 +110,7 @@ api.get('/meta', wrap(async (req, res) => {
   const uniq = a => [...new Set(a.filter(Boolean).map(x => x.trim()))].sort((x, y) => x.localeCompare(y));
   res.json({
     stages: D.STAGES, repairTypes: D.REPAIR_TYPES, warrantyDefault: D.WARRANTY_DEFAULT, partKinds: D.PART_KINDS,
-    works: D.WORKS, partDefaultWorks: D.PART_DEFAULT_WORKS, partStatus: D.PART_STATUS, holds: D.HOLDS,
+    works: D.WORKS, partDefaultWorks: D.PART_DEFAULT_WORKS, partStatus: D.PART_STATUS, holds: await getHolds(),
     models: uniq([...(set.models || []), ...m.rows.map(r => r.model)]),
     customers: uniq([...(set.customers || []), ...c.rows.map(r => r.customer)]),
   });
@@ -100,7 +119,7 @@ api.get('/meta', wrap(async (req, res) => {
 // ---------- users ----------
 api.get('/users', wrap(async (req, res) => {
   const cols = req.user.role === 'admin' ? ', init_pin' : '';
-  const { rows } = await q(`select id, name, position, branch, phone, role, active${cols} from qz_users order by active desc, branch, name`);
+  const { rows } = await q(`select id, name, position, branch, phone, role, active, avatar_id${cols} from qz_users order by active desc, branch, name`);
   res.json(rows);
 }));
 api.post('/users', admin, wrap(async (req, res) => {
@@ -118,6 +137,15 @@ api.put('/users/:id', admin, wrap(async (req, res) => {
     [name, position, branch, phone || null, role === 'admin' ? 'admin' : 'staff', active !== false, req.params.id]);
   res.json({ ok: true });
 }));
+async function setAvatar(uid, imageId) {
+  if (imageId) {
+    const im = await q('select id from qz_images where id=$1', [imageId]);
+    if (!im.rows.length) throw new Error('Зураг олдсонгүй');
+  }
+  await q('update qz_users set avatar_id=$1 where id=$2', [imageId || null, uid]);
+}
+api.post('/me/avatar', wrap(async (req, res) => { await setAvatar(req.user.id, Number(req.body.image_id) || null); res.json({ ok: true }); }));
+api.post('/users/:id/avatar', admin, wrap(async (req, res) => { await setAvatar(Number(req.params.id), Number(req.body.image_id) || null); res.json({ ok: true }); }));
 api.post('/users/:id/reset', admin, wrap(async (req, res) => {
   const p = pin();
   await q('update qz_users set pass_hash=$1, init_pin=$2 where id=$3', [bcrypt.hashSync(p, 10), p, req.params.id]);
@@ -186,7 +214,47 @@ api.get('/next-code', wrap(async (req, res) => res.json({ code: await nextCode()
 
 async function event(job_id, user_id, kind, text) {
   await q('insert into qz_events(job_id, user_id, kind, text) values($1,$2,$3,$4)', [job_id, user_id, kind, text]);
+  try {
+    const j = job_id ? (await q('select code, model from qz_jobs where id=$1', [job_id])).rows[0] : null;
+    const u = user_id ? (await q('select name from qz_users where id=$1', [user_id])).rows[0] : null;
+    push(user_id, { title: j ? `${j.code} · ${j.model || ''}`.trim() : 'Квант Засвар', body: (u ? u.name + ': ' : '') + text, url: job_id ? `/#/job/${job_id}` : '/#/feed', tag: job_id ? 'job-' + job_id : 'feed' });
+  } catch (e) { console.error('push', e.message); }
 }
+
+// ---------- web push ----------
+let pushReady = false;
+async function initPush() {
+  let r = await q("select value from qz_settings where key='vapid'");
+  if (!r.rows.length) {
+    const k = webpush.generateVAPIDKeys();
+    await q("insert into qz_settings values('vapid',$1) on conflict do nothing", [JSON.stringify(k)]);
+    r = await q("select value from qz_settings where key='vapid'");
+  }
+  const k = JSON.parse(r.rows[0].value);
+  webpush.setVapidDetails('mailto:admin@kvant-zasvar.onrender.com', k.publicKey, k.privateKey);
+  pushReady = k.publicKey;
+}
+function push(exceptUserId, payload) {
+  if (!pushReady) return;
+  q('select id, sub from qz_push where user_id <> $1', [exceptUserId || 0]).then(({ rows }) => {
+    for (const r of rows) {
+      webpush.sendNotification(r.sub, JSON.stringify(payload), { TTL: 3600 * 12 }).catch(err => {
+        if (err.statusCode === 404 || err.statusCode === 410) q('delete from qz_push where id=$1', [r.id]).catch(() => {});
+      });
+    }
+  }).catch(e => console.error('push', e.message));
+}
+api.get('/push/key', (req, res) => res.json({ key: pushReady || null }));
+api.post('/push/subscribe', wrap(async (req, res) => {
+  const sub = req.body && req.body.sub;
+  if (!sub || !sub.endpoint) return res.status(400).json({ error: 'Буруу' });
+  await q('insert into qz_push(user_id, endpoint, sub) values($1,$2,$3) on conflict(endpoint) do update set user_id=excluded.user_id, sub=excluded.sub', [req.user.id, sub.endpoint, sub]);
+  res.json({ ok: true });
+}));
+api.post('/push/unsubscribe', wrap(async (req, res) => {
+  await q('delete from qz_push where endpoint=$1', [String(req.body.endpoint || '')]);
+  res.json({ ok: true });
+}));
 
 api.post('/jobs', admin, wrap(async (req, res) => {
   const b = req.body;
@@ -238,7 +306,7 @@ api.put('/jobs/:id', wrap(async (req, res) => {
   await q(`update qz_jobs set ${keys.map((k, i) => `${k}=$${i + 1}`).join(', ')}, needs_review=false, updated_at=now() where id=$${keys.length + 1}`, [...keys.map(k => upd[k]), j.id]);
   const msgs = [];
   if ('repair_type' in upd && upd.repair_type !== j.repair_type) msgs.push(`Засварын төрөл: ${upd.repair_type || 'тодорхойгүй'}`);
-  if ('hold' in upd && upd.hold !== j.hold) msgs.push(upd.hold ? `Зогссон: ${D.HOLDS[upd.hold] || upd.hold}` : 'Ажил үргэлжилж эхэллээ');
+  if ('hold' in upd && upd.hold !== j.hold) msgs.push(upd.hold ? `Төлөв: ${(await getHolds())[upd.hold] || upd.hold}` : 'Ажил үргэлжилж эхэллээ');
   if ('outcome' in upd && upd.outcome !== j.outcome) msgs.push(upd.outcome === 'unrepairable' ? 'Засварлах боломжгүй гэж тэмдэглэлээ' : 'Засварлах боломжгүй тэмдэглэгээг хаслаа');
   if (msgs.length) await event(j.id, req.user.id, 'update', msgs.join('. '));
   else if (keys.some(k => !['note'].includes(k))) await event(j.id, req.user.id, 'update', 'Ажлын мэдээлэл засварлагдлаа');
@@ -428,6 +496,12 @@ api.post('/messages', wrap(async (req, res) => {
     [channel, req.user.id, (body || '').trim().slice(0, 4000), (image_ids || []).map(Number).slice(0, 10)]);
   await q('insert into qz_reads values($1,$2,$3) on conflict(user_id,channel) do update set last_id=greatest(qz_reads.last_id, excluded.last_id)', [req.user.id, channel, rows[0].id]);
   if (channel.startsWith('job:') && (image_ids || []).length) await event(Number(channel.slice(4)), req.user.id, 'photo', `${image_ids.length} зураг нэмэв`);
+  {
+    const names = { general: 'Нийт компани', ub: 'Улаанбаатар салбар', bn: 'Багануур салбар' };
+    let title = '💬 ' + (names[channel] || 'Чат'), url = '/#/chat/' + channel;
+    if (channel.startsWith('job:')) { const j = (await q('select code, model from qz_jobs where id=$1', [Number(channel.slice(4))])).rows[0]; title = '💬 ' + (j ? j.code + ' · ' + (j.model || '') : 'Ажлын яриа'); url = '/#/job/' + channel.slice(4) + '/chat'; }
+    push(req.user.id, { title, body: `${req.user.name}: ${(body || '').trim() || '📷 Зураг'}`.slice(0, 180), url, tag: 'chat-' + channel });
+  }
   res.json({ id: rows[0].id });
 }));
 api.delete('/messages/:id', wrap(async (req, res) => {
@@ -458,12 +532,13 @@ api.post('/admin/import', admin, express.json({ limit: '10mb' }), wrap(async (re
 // ---------- export ----------
 api.get('/export.csv', admin, wrap(async (req, res) => {
   const { rows } = await q(`select ${JOB_COLS} from qz_jobs j order by j.received_date desc nulls last`);
+  const HOLDS = await getHolds();
   const stage = k => D.STAGES.find(s => s.key === k)?.label || k;
   const head = ['Ажлын дугаар', 'Сериал', 'Модель', 'Харилцагч', 'Засварын төрөл', 'Шат', 'Тэмдэглэгээ', 'Давтамж', 'Хүлээн авсан огноо', 'Хүлээн авсан ажилтан',
     'Ажил нээсэн', 'Ажил дууссан', 'Хүлээлгэн өгсөн огноо', 'Хүлээлгэн өгсөн ажилтан', 'Баталгаа (хоног)', 'Баталгаа дуусах', 'Тайлбар'];
   const esc = v => v == null ? '' : `"${String(v).replace(/"/g, '""')}"`;
   const lines = rows.map(r => [r.code, r.serial, r.model, r.customer, r.repair_type, stage(r.stage),
-    [r.outcome === 'unrepairable' ? 'Засварлах боломжгүй' : '', r.hold ? D.HOLDS[r.hold] : '', r.warranty_return ? 'Баталгаат хугацаанд ирсэн' : ''].filter(Boolean).join('; '),
+    [r.outcome === 'unrepairable' ? 'Засварлах боломжгүй' : '', r.hold ? (HOLDS[r.hold] || r.hold) : '', r.warranty_return ? 'Баталгаат хугацаанд ирсэн' : ''].filter(Boolean).join('; '),
     r.visit_no, r.received_date, r.received_by, r.open_date, r.done_date, r.delivered_date, r.delivered_by, r.warranty_days, r.warranty_end, r.note].map(esc).join(','));
   res.setHeader('Content-Type', 'text/csv; charset=utf-8');
   res.setHeader('Content-Disposition', `attachment; filename="zasvar-${new Date().toISOString().slice(0, 10)}.csv"`);
@@ -486,12 +561,14 @@ app.get('/qr.svg', wrap(async (req, res) => {
   res.send(await QRCode.toString(url, { type: 'svg', margin: 1, color: { dark: '#0B1C36', light: '#ffffff' } }));
 }));
 app.get('/healthz', (req, res) => res.send('ok'));
-const PUBLIC = { '/app.js': 'app.js', '/app.css': 'app.css', '/logo.png': 'logo.png', '/manifest.json': 'manifest.json' };
+const PUBLIC = { '/app.js': 'app.js', '/app.css': 'app.css', '/logo.png': 'logo.png', '/manifest.json': 'manifest.json', '/icon-192.png': 'icon-192.png', '/icon-512.png': 'icon-512.png' };
+app.get('/sw.js', (req, res) => { res.setHeader('Cache-Control', 'no-cache'); res.setHeader('Content-Type', 'application/javascript'); res.sendFile(path.join(__dirname, 'sw.js')); });
 app.get(Object.keys(PUBLIC), (req, res) => { res.setHeader('Cache-Control', 'public, max-age=3600'); res.sendFile(path.join(__dirname, PUBLIC[req.path])); });
 app.get('*', (req, res) => { res.setHeader('Cache-Control', 'no-cache'); res.sendFile(path.join(__dirname, 'index.html')); });
 
 const PORT = process.env.PORT || 3000;
-init().then(secret => {
+init().then(async secret => {
   SECRET = process.env.SESSION_SECRET || secret;
+  await initPush().catch(e => console.error('push init', e.message));
   app.listen(PORT, () => console.log('Listening on', PORT));
 }).catch(e => { console.error('DB init failed', e); process.exit(1); });

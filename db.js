@@ -43,6 +43,8 @@ create table if not exists qz_messages (
   id serial primary key, channel text not null, user_id int, body text, image_ids int[] default '{}',
   at timestamptz not null default now());
 create index if not exists qz_messages_ch on qz_messages(channel, id);
+alter table qz_users add column if not exists avatar_id int;
+create table if not exists qz_push (id serial primary key, user_id int not null, endpoint text not null unique, sub jsonb not null, created_at timestamptz not null default now());
 create table if not exists qz_reads (user_id int, channel text, last_id int, primary key(user_id, channel));
 `;
 

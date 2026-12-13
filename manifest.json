@@ -1,0 +1,9 @@
+{
+  "name": "Квант Майнинг — Засварын платформ",
+  "short_name": "Квант Засвар",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0B1C36",
+  "theme_color": "#0B1C36",
+  "icons": [{ "src": "/logo.png", "sizes": "194x64", "type": "image/png" }]
+}

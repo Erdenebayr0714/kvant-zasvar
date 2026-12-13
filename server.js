@@ -243,6 +243,14 @@ async function initPush() {
   webpush.setVapidDetails('mailto:admin@kvant-zasvar.onrender.com', k.publicKey, k.privateKey);
   pushReady = k.publicKey;
 }
+function pushTo(userIds, payload) {
+  if (!pushReady || !userIds.length) return;
+  q('select id, sub from qz_push where user_id = any($1)', [userIds]).then(({ rows }) => {
+    for (const r of rows) webpush.sendNotification(r.sub, JSON.stringify(payload), { TTL: 3600 * 24 }).catch(err => {
+      if (err.statusCode === 404 || err.statusCode === 410) q('delete from qz_push where id=$1', [r.id]).catch(() => {});
+    });
+  }).catch(() => {});
+}
 function push(exceptUserId, payload) {
   if (!pushReady) return;
   q('select id, sub from qz_push where user_id <> $1', [exceptUserId || 0]).then(({ rows }) => {
@@ -530,12 +538,61 @@ api.post('/images', wrap(async (req, res) => {
   const buf = Buffer.from(m[3], 'base64');
   if (buf.length > 3 * 1024 * 1024) return res.status(400).json({ error: 'Зураг хэт том' });
   const { rows } = await q('insert into qz_images(mime, data, user_id) values($1,$2,$3) returning id', [m[1], buf, req.user.id]);
+  checkStorage().catch(() => {});
   res.json({ id: rows[0].id });
 }));
 
 api.post('/admin/import', admin, express.json({ limit: '10mb' }), wrap(async (req, res) => {
   try { await seed(req.body); } catch (e) { return res.status(400).json({ error: e.message }); }
   res.json({ ok: true });
+}));
+
+// ---------- storage & photo cleanup ----------
+const STORAGE_LIMIT = (Number(process.env.STORAGE_LIMIT_MB) || 512) * 1024 * 1024;
+async function storageInfo() {
+  const db = Number((await q('select pg_database_size(current_database()) n')).rows[0].n);
+  const im = (await q('select count(*)::int c, coalesce(sum(length(data)),0)::bigint b from qz_images')).rows[0];
+  return { used: db, limit: STORAGE_LIMIT, pct: Math.round(db / STORAGE_LIMIT * 1000) / 10, images: im.c, imageBytes: Number(im.b) };
+}
+let lastStorageCheck = 0;
+async function checkStorage() {
+  if (Date.now() - lastStorageCheck < 10 * 60 * 1000) return;
+  lastStorageCheck = Date.now();
+  const s = await storageInfo();
+  if (s.pct < 80) return;
+  const r = await q("select value from qz_settings where key='storage_alert'");
+  if (r.rows.length && Date.now() - Number(r.rows[0].value) < 24 * 3600 * 1000) return;
+  await q("insert into qz_settings values('storage_alert',$1) on conflict(key) do update set value=excluded.value", [String(Date.now())]);
+  const admins = (await q("select id from qz_users where role='admin' and active")).rows.map(x => x.id);
+  pushTo(admins, { title: '⚠ Багтаамж ' + s.pct + '% дүүрлээ', body: 'Тохиргоо → Багтаамж хэсгээс хүлээлгэн өгсөн ажлуудын зургийг устгаж зай чөлөөлнө үү.', url: '/#/settings', tag: 'storage' });
+}
+api.get('/admin/storage', admin, wrap(async (req, res) => res.json(await storageInfo())));
+api.get('/admin/photos', admin, wrap(async (req, res) => {
+  const { rows } = await q(`select j.id, j.code, j.model, j.customer, to_char(j.delivered_date,'YYYY-MM-DD') delivered_date,
+      count(i.id)::int photos, coalesce(sum(length(i.data)),0)::bigint bytes
+    from qz_jobs j join qz_messages m on m.channel = 'job:'||j.id
+    join qz_images i on i.id = any(m.image_ids)
+    where j.stage='delivered' group by j.id order by j.delivered_date nulls first, j.code`);
+  res.json(rows.map(r => ({ ...r, bytes: Number(r.bytes) })));
+}));
+async function deleteJobPhotos(jobIds) {
+  const ch = jobIds.map(id => 'job:' + Number(id));
+  const { rows } = await q('select id, image_ids from qz_messages where channel = any($1) and cardinality(image_ids) > 0', [ch]);
+  const ids = rows.flatMap(r => r.image_ids);
+  const avatars = new Set((await q('select avatar_id from qz_users where avatar_id is not null')).rows.map(r => r.avatar_id));
+  const del = ids.filter(i => !avatars.has(i));
+  if (del.length) await q('delete from qz_images where id = any($1)', [del]);
+  await q(`update qz_messages set image_ids='{}', body = case when coalesce(body,'')='' then '🗑 Зураг устгагдсан' else body || E'\n🗑 Зураг устгагдсан' end where id = any($1)`, [rows.map(r => r.id)]);
+  return del.length;
+}
+api.post('/admin/photos/delete', admin, wrap(async (req, res) => {
+  const ids = (req.body.job_ids || []).map(Number).filter(Boolean);
+  if (!ids.length) return res.status(400).json({ error: 'Ажил сонгоно уу' });
+  const ok = await q("select id from qz_jobs where id = any($1) and stage='delivered'", [ids]);
+  const n = await deleteJobPhotos(ok.rows.map(r => r.id));
+  for (const r of ok.rows) await q("insert into qz_events(job_id, user_id, kind, text) values($1,$2,'photo','Ажлын зургууд устгагдлаа (зай чөлөөлөх)')", [r.id, req.user.id]);
+  q('vacuum full qz_images').catch(e => console.error('vacuum', e.message));
+  res.json({ deleted: n });
 }));
 
 // ---------- export ----------

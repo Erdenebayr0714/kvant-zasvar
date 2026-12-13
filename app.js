@@ -564,7 +564,15 @@ async function pageJob(id, tab) {
     stopTimers(); every(20000, pollUnread);
     const el = $('#tabc');
     if (tab === 'work') return drawParts(el, j, () => pageJob(id, 'work'));
-    if (tab === 'chat') return chatView(el, chatCh, true);
+    if (tab === 'chat') {
+      chatView(el, chatCh, true);
+      if (isAdmin() && j.stage === 'delivered') {
+        const b = document.createElement('button'); b.className = 'btn danger sm mt'; b.innerHTML = `${ic('trash')} Энэ ажлын бүх зургийг устгах`;
+        b.onclick = async () => { if (!(await confirmBox('Энэ ажлын чатад илгээсэн бүх зургийг устгах уу? Бичвэр хэвээр үлдэнэ.', 'Устгах', true))) return; try { const r = await api('/admin/photos/delete', { method: 'POST', body: { job_ids: [j.id] } }); toast(`${r.deleted} зураг устгагдлаа`); pageJob(id, 'chat'); } catch (e) { fail(e); } };
+        el.appendChild(b);
+      }
+      return;
+    }
     if (tab === 'log') { el.innerHTML = `<div class="card pad"><div class="feed">${j.events.map(e => feedItem(e, false)).join('') || '<div class="empty">Түүх алга</div>'}</div></div>`; return; }
     if (tab === 'hist') {
       el.innerHTML = j.history.length ? `<div class="hist">${j.history.map(h => `<a href="#/job/${h.id}"><b>${esc(h.code)}</b><div style="flex:1;min-width:0"><div class="small b">${esc(h.repair_type || 'Төрөл тодорхойгүй')} · ${esc(h.customer || '')}</div>
@@ -932,6 +940,32 @@ function editUser(u) {
   });
 }
 
+// ---------------- storage ----------------
+const mb = b => b < 1048576 ? Math.max(1, Math.round(b / 1024)) + ' KB' : (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB';
+async function drawStorage() {
+  const [s, list] = await Promise.all([api('/admin/storage'), api('/admin/photos')]);
+  const col = s.pct >= 80 ? 'var(--red)' : s.pct >= 60 ? 'var(--orange)' : 'var(--green)';
+  $('#stg').innerHTML = `<div class="row" style="justify-content:space-between"><b style="color:var(--text);font-size:15px">${mb(s.used)} / ${mb(s.limit)}</b><b style="color:${col}">${s.pct}%</b></div>
+    <div class="pipe" style="margin-top:6px"><span class="bar" style="display:block"><i style="width:${Math.min(100, s.pct)}%;background:${col}"></i></span></div>
+    <div class="mt" style="margin-top:8px">Нийт ${s.images} зураг (${mb(s.imageBytes)}). ${s.pct >= 80 ? '<b style="color:var(--red)">Багтаамж дүүрч байна — зураг устгаж зай чөлөөлнө үү.</b>' : '80% хүрэхэд танд мэдэгдэл ирнэ.'}</div>`;
+  const total = list.reduce((a, x) => a + x.bytes, 0);
+  $('#phl').innerHTML = list.length ? `<div class="row wrap" style="justify-content:space-between;gap:8px"><b>Хүлээлгэн өгсөн ажлуудын зураг: ${list.length} ажил, ${mb(total)}</b>
+      <div class="row" style="gap:6px"><button class="btn sm" id="phall">Бүгдийг сонгох</button><button class="btn danger sm" id="phdel" disabled>${ic('trash')} Сонгосныг устгах</button></div></div>
+    <div class="list mt">${list.map(j => `<label class="lrow" style="grid-template-columns:28px 64px 1fr auto;cursor:pointer"><input type="checkbox" data-ph="${j.id}" style="width:20px;height:20px">
+      <span class="code">${esc(j.code)}</span><div style="min-width:0"><div class="small b" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${esc(j.model || '')}</div><div class="xs muted">Өгсөн ${fmtDate(j.delivered_date)} · ${j.photos} зураг</div></div><span class="small b">${mb(j.bytes)}</span></label>`).join('')}</div>`
+    : '<div class="small muted">Хүлээлгэн өгсөн ажлуудад устгах зураг алга.</div>';
+  if (!list.length) return;
+  const upd = () => { const n = $$('[data-ph]:checked').length; $('#phdel').disabled = !n; $('#phdel').innerHTML = `${ic('trash')} ${n ? n + ' ажлын зургийг устгах' : 'Сонгосныг устгах'}`; };
+  $$('[data-ph]').forEach(c => c.onchange = upd);
+  $('#phall').onclick = () => { const all = $$('[data-ph]'); const on = all.some(c => !c.checked); all.forEach(c => c.checked = on); upd(); };
+  $('#phdel').onclick = async () => {
+    const ids = $$('[data-ph]:checked').map(c => Number(c.dataset.ph));
+    const bytes = list.filter(j => ids.includes(j.id)).reduce((a, x) => a + x.bytes, 0);
+    if (!(await confirmBox(`${ids.length} ажлын бүх зургийг (${mb(bytes)}) устгах уу? Ажлын бүртгэл, түүх, чатын бичвэр хэвээр үлдэнэ. Зургийг сэргээх боломжгүй.`, 'Устгах', true))) return;
+    try { const r = await api('/admin/photos/delete', { method: 'POST', body: { job_ids: ids } }); toast(`${r.deleted} зураг устгагдлаа`); setTimeout(drawStorage, 1500); } catch (e) { fail(e); }
+  };
+}
+
 // ---------------- share / settings / menu ----------------
 function pageShare() {
   const page = shell('share', 'Хуваалцах');
@@ -959,6 +993,9 @@ function pageSettings() {
       <div class="field"><label class="f">Одоогийн нууц үг</label><input class="in" type="password" id="op"></div>
       <div class="field"><label class="f">Шинэ нууц үг</label><input class="in" type="password" id="np"></div>
       <button class="btn pri" id="sp">Солих</button></div>
+    ${isAdmin() ? `<div class="card pad" style="grid-column:1/-1"><h3 class="sec">${ic('box')} Багтаамж ба зураг цэвэрлэх</h3>
+      <div id="stg" class="small muted">Ачаалж байна…</div>
+      <div id="phl" class="mt"></div></div>` : ''}
     ${isAdmin() ? `<div class="card pad"><h3 class="sec">${ic('pause')} Ажлын төлөвүүд</h3><p class="small muted" style="margin-top:0">Ажлын хуудасны «Төлөв» хэсэгт гарах сонголтууд. Нэмэх, нэр засах, устгах боломжтой.</p>
       <div id="hl" class="col" style="gap:8px"></div>
       <div class="row wrap mt" style="gap:8px"><button class="btn" id="hadd">${ic('plus')} Төлөв нэмэх</button><button class="btn pri" id="hsave">Хадгалах</button></div></div>` : ''}
@@ -976,6 +1013,7 @@ function pageSettings() {
   drawPush();
   $('#avf').onchange = async e => { const f = e.target.files[0]; if (!f) return; try { toast('Зураг хуулж байна…'); await uploadAvatar(f); toast('Профайл зураг солигдлоо'); pageSettings(); } catch (er) { fail(er); } };
   if ($('#avdel')) $('#avdel').onclick = async () => { try { await api('/me/avatar', { method: 'POST', body: { image_id: null } }); S.users = await api('/users'); S.me = await api('/me'); pageSettings(); } catch (er) { fail(er); } };
+  if (isAdmin()) drawStorage();
   if (isAdmin()) {
     let hs = Object.entries(S.meta.holds).map(([key, label]) => ({ key, label }));
     const drawH = () => {

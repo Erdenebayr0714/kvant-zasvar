@@ -292,3 +292,11 @@ hr.sep{border:0;border-top:1px solid var(--line);margin:14px 0}
 .chip .ic,.jc .days .ic{width:13px;height:13px}
 .pick button .ic{width:15px;height:15px;vertical-align:-2px}
 @media (max-width:900px){.conv .hd{display:none}}
+
+/* mobile overflow fix */
+html,body{overflow-x:hidden}
+.grid>*{min-width:0}
+h3.sec{flex-wrap:wrap}
+@media (max-width:700px){.g2,.g3{grid-template-columns:minmax(0,1fr)}}
+html{touch-action:manipulation;-webkit-text-size-adjust:100%}
+.in,select,textarea,input{font-size:16px}

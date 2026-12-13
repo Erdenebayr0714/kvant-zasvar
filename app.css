@@ -308,3 +308,7 @@ img.av{display:block;border-radius:50%}
 #nxt{white-space:normal;text-align:left;max-width:100%}
 .md .task select{max-width:150px}
 @media (max-width:420px){.task{flex-wrap:wrap}.task select{max-width:none;flex:1 1 100%}}
+
+.msg .who span{font-weight:500;color:var(--muted)}
+.msg.me .who{text-align:right}
+.msg .av{margin-top:16px}

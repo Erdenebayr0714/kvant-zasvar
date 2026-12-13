@@ -771,6 +771,7 @@ async function pageChat(ch) {
     <div class="card conv" id="conv">${ch ? '' : '<div class="empty" style="margin:auto">Суваг сонгоно уу</div>'}</div></div>`;
   if (!ch && innerWidth > 900) { location.replace('#/chat/general'); return; }
   if (ch) chatView($('#conv'), ch, false);
+  fitConv();
 }
 function chatView(el, ch, embedded) {
   let lastId = 0, pending = [];
@@ -791,8 +792,8 @@ function chatView(el, ch, embedded) {
       if (day !== lastDay) { lastDay = day; const d = new Date(m.at); box.insertAdjacentHTML('beforeend', `<div class="daysep">${day === new Date().toDateString() ? 'Өнөөдөр' : `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`}</div>`); }
       const me = m.user_id === S.me.id, sys = !m.user_id;
       const imgs = (m.image_ids || []).length ? `<div class="imgs">${m.image_ids.map(i => `<img src="/img/${i}" data-zoom loading="lazy">`).join('')}</div>` : '';
-      box.insertAdjacentHTML('beforeend', `<div class="msg ${me ? 'me' : ''} ${sys ? 'sys' : ''}" data-id="${m.id}">${me || sys ? '' : avatar(m.user_name, 30)}<div>
-        ${!me && !sys ? `<div class="who">${esc(m.user_name || 'Хасагдсан ажилтан')}</div>` : ''}<div class="bub">${esc(m.body || '')}${imgs}</div><div class="when">${hhmm(m.at)}</div></div></div>`);
+      box.insertAdjacentHTML('beforeend', `<div class="msg ${me ? 'me' : ''} ${sys ? 'sys' : ''}" data-id="${m.id}">${sys ? '' : avatar(m.user_name || '?', 32)}<div style="min-width:0">
+        ${!sys ? `<div class="who">${esc(m.user_name || 'Хасагдсан ажилтан')}${m.position ? ` <span>· ${esc(m.position)}</span>` : ''}</div>` : ''}<div class="bub">${esc(m.body || '')}${imgs}</div><div class="when">${hhmm(m.at)}</div></div></div>`);
       lastId = Math.max(lastId, m.id);
     }
     if (initial || nearBottom || ms.some(m => m.user_id === S.me.id)) box.scrollTop = box.scrollHeight;
@@ -820,6 +821,19 @@ function chatView(el, ch, embedded) {
   };
   $('#sd', el).onclick = send;
 }
+
+function fitConv() {
+  const c = $('#conv'); if (!c) return;
+  if (innerWidth > 900) { c.style.cssText = ''; return; }
+  const top = $('.top').getBoundingClientRect().bottom;
+  const nav = $('.bottom'); const vv = window.visualViewport;
+  const visBottom = vv ? vv.height + vv.offsetTop : innerHeight;
+  const navTop = nav ? nav.getBoundingClientRect().top : innerHeight;
+  const bottom = Math.max(0, innerHeight - Math.min(navTop, visBottom));
+  c.style.cssText = `position:fixed;left:0;right:0;top:${top}px;bottom:${bottom}px;height:auto;margin:0;border-radius:0;border:0;z-index:5`;
+}
+window.addEventListener('resize', () => fitConv());
+if (window.visualViewport) visualViewport.addEventListener('resize', () => fitConv());
 
 // ---------------- feed ----------------
 async function pageFeed() {

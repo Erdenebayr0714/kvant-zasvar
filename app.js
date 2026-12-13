@@ -307,7 +307,7 @@ async function pageHome() {
   page.innerHTML = '<div class="spinner"></div>';
   const [d, ev] = await Promise.all([api('/dashboard'), api('/events?limit=12')]);
   const hour = new Date().getHours();
-  const greet = hour < 12 ? 'Өглөөний мэнд' : hour < 18 ? 'Өдрийн мэнд' : 'Оройн мэнд';
+  const greet = hour >= 5 && hour < 12 ? 'Өглөөний мэнд' : hour >= 12 && hour < 18 ? 'Өдрийн мэнд' : 'Оройн мэнд';
   const order = S.meta.stages.filter(s => s.key !== 'delivered');
   const max = Math.max(1, ...d.stages.map(s => s.n));
   const sn = k => (d.stages.find(s => s.key === k || s.stage === k) || {}).n || 0;

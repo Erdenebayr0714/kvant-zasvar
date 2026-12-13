@@ -137,6 +137,15 @@ api.put('/users/:id', admin, wrap(async (req, res) => {
     [name, position, branch, phone || null, role === 'admin' ? 'admin' : 'staff', active !== false, req.params.id]);
   res.json({ ok: true });
 }));
+api.delete('/users/:id', admin, wrap(async (req, res) => {
+  const id = Number(req.params.id);
+  if (id === req.user.id) return res.status(400).json({ error: 'Өөрийгөө устгах боломжгүй' });
+  await q('update qz_tasks set assignee_id=null where assignee_id=$1', [id]);
+  await q('delete from qz_push where user_id=$1', [id]);
+  await q('delete from qz_reads where user_id=$1', [id]);
+  await q('delete from qz_users where id=$1', [id]);
+  res.json({ ok: true });
+}));
 async function setAvatar(uid, imageId) {
   if (imageId) {
     const im = await q('select id from qz_images where id=$1', [imageId]);

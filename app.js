@@ -792,7 +792,7 @@ function chatView(el, ch, embedded) {
       const me = m.user_id === S.me.id, sys = !m.user_id;
       const imgs = (m.image_ids || []).length ? `<div class="imgs">${m.image_ids.map(i => `<img src="/img/${i}" data-zoom loading="lazy">`).join('')}</div>` : '';
       box.insertAdjacentHTML('beforeend', `<div class="msg ${me ? 'me' : ''} ${sys ? 'sys' : ''}" data-id="${m.id}">${me || sys ? '' : avatar(m.user_name, 30)}<div>
-        ${!me && !sys ? `<div class="who">${esc(m.user_name || '')}</div>` : ''}<div class="bub">${esc(m.body || '')}${imgs}</div><div class="when">${hhmm(m.at)}</div></div></div>`);
+        ${!me && !sys ? `<div class="who">${esc(m.user_name || 'Хасагдсан ажилтан')}</div>` : ''}<div class="bub">${esc(m.body || '')}${imgs}</div><div class="when">${hhmm(m.at)}</div></div></div>`);
       lastId = Math.max(lastId, m.id);
     }
     if (initial || nearBottom || ms.some(m => m.user_id === S.me.id)) box.scrollTop = box.scrollHeight;
@@ -892,6 +892,7 @@ function editUser(u) {
     <div class="field"><label class="f">Эрх</label><select class="in" id="u_role"><option value="staff">Ажилтан</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>Админ</option></select></div>
     ${!nu ? `<div class="field row" style="gap:10px">${avatar(u.name, 48)}<label class="btn sm">${ic('img')} Зураг солих<input type="file" accept="image/*" hidden id="u_av"></label></div>` : ''}
     ${!nu ? `<div class="field"><label class="row" style="gap:8px"><input type="checkbox" id="u_active" ${u.active ? 'checked' : ''}> Идэвхтэй (нэвтрэх эрхтэй)</label></div>` : ''}
+    ${!nu && u.id !== S.me.id ? `<div class="row wrap mb" style="gap:8px">${u.active ? `<button class="btn danger sm" id="udeact">${ic('x')} Ажилтныг хасах</button>` : ''}<button class="btn danger sm" id="udel">${ic('trash')} Бүр мөсөн устгах</button></div>` : ''}
     <div class="acts">${!nu ? `<button class="btn" id="rst">Нууц үг шинэчлэх</button><span style="flex:1"></span>` : ''}<button class="btn" data-close>Болих</button><button class="btn pri" id="ok">Хадгалах</button></div>`, (m, close) => {
     $('#ok', m).onclick = async () => {
       const b = { name: $('#u_name', m).value.trim(), position: $('#u_position', m).value.trim(), branch: $('#u_branch', m).value, phone: $('#u_phone', m).value.trim(), role: $('#u_role', m).value, active: nu ? true : $('#u_active', m).checked };
@@ -900,6 +901,14 @@ function editUser(u) {
         else { await api('/users/' + u.id, { method: 'PUT', body: b }); close(); toast('Хадгалагдлаа'); }
         S.users = await api('/users'); if (location.hash.startsWith('#/staff')) pageStaff();
       } catch (e) { fail(e); }
+    };
+    if ($('#udeact', m)) $('#udeact', m).onclick = async () => {
+      if (!(await confirmBox(`<b>${esc(u.name)}</b>-г ажилтнуудын жагсаалтаас хасах уу? Нэвтрэх эрхгүй болно. Түүний хийсэн ажлын түүх хадгалагдана, хүсвэл дахин идэвхжүүлж болно.`, 'Хасах', true))) return;
+      try { await api('/users/' + u.id, { method: 'PUT', body: { name: u.name, position: u.position, branch: u.branch, phone: u.phone, role: u.role, active: false } }); close(); toast('Ажилтан хасагдлаа'); S.users = await api('/users'); pageStaff(); } catch (e) { fail(e); }
+    };
+    if ($('#udel', m)) $('#udel', m).onclick = async () => {
+      if (!(await confirmBox(`<b>${esc(u.name)}</b>-г бүр мөсөн устгах уу? Буцаах боломжгүй. Түүнд оноогдсон ажлууд гүйцэтгэгчгүй болно, чатын мессеж нь «Хасагдсан ажилтан» гэж харагдана.`, 'Устгах', true))) return;
+      try { await api('/users/' + u.id, { method: 'DELETE' }); close(); toast('Ажилтан устгагдлаа'); S.users = await api('/users'); pageStaff(); } catch (e) { fail(e); }
     };
     if ($('#u_av', m)) $('#u_av', m).onchange = async e => { const f = e.target.files[0]; if (!f) return; try { await uploadAvatar(f, u.id); close(); toast('Зураг солигдлоо'); if (location.hash.startsWith('#/staff')) pageStaff(); } catch (er) { fail(er); } };
     if ($('#rst', m)) $('#rst', m).onclick = async () => {
